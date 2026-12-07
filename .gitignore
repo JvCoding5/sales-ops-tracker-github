@@ -1,0 +1,14 @@
+# dados gerados pelo app ao rodar (ficam ao lado da pasta app/)
+dados/
+backups/
+exportacoes/
+Documentação/
+*.lnk
+Abrir SalesOps*
+
+# Python / sistema
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+node_modules/
