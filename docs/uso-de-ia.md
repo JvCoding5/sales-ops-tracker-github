@@ -1,6 +1,6 @@
 # Como usei IA neste projeto
 
-Este projeto foi construído com a ajuda de um assistente de IA (Claude, da Anthropic). A maior parte do código foi escrita pela IA. O problema, as regras de negócio, as decisões e a validação com dados reais foram meus.
+Este projeto foi construído com a ajuda de um assistente de IA: o **Claude Opus 5.5**, da Anthropic. A maior parte do código foi escrita pela IA. O problema, as regras de negócio, as decisões e a validação com dados reais foram meus.
 
 Prefiro deixar isso claro, porque é assim que eu trabalho: uso a IA como ferramenta para construir mais rápido, e a minha responsabilidade é saber **o que** precisa ser feito, **por que** e **se o resultado está certo**.
 
