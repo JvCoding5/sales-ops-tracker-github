@@ -32,6 +32,7 @@ Um app que roda no computador do vendedor (Python + SQLite, sem nuvem e sem inst
 | **SQL**: consultas de exemplo (SQLite e T-SQL), conferidas contra os números do app | [docs/sql/](docs/sql) |
 | **Decisões**: por que cada regra é como é, com os trade-offs | [docs/decisoes.md](docs/decisoes.md) |
 | **Arquitetura**: servidor HTTP em Python puro, SPA em um arquivo e API REST simples | [docs/arquitetura.md](docs/arquitetura.md) |
+| **Uso de IA**: o que eu decidi, o que a IA escreveu e como validei o resultado | [docs/uso-de-ia.md](docs/uso-de-ia.md) |
 
 ## Telas
 
