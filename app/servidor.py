@@ -1,14 +1,35 @@
 # -*- coding: utf-8 -*-
 r"""
-SalesOps - servidor local.
+SalesOps - servidor local (back-end).
 
-Roda só no seu computador (endereço salesops.localhost:8765, que aponta para 127.0.0.1), sem internet.
+Roda só no computador do usuário (endereço salesops.localhost:8765, que aponta para 127.0.0.1),
+sem internet e sem dependências além da biblioteca padrão do Python.
+
+Responsabilidades:
+  - criar e migrar o banco SQLite (dados/salesops.db);
+  - expor uma API em JSON para a interface (app/web/index.html);
+  - validar tudo antes de gravar e gravar importações numa transação única;
+  - proteger os dados: backup diário, lixeira e controle de versão por linha;
+  - salvar os relatórios gerados no navegador e copiar o banco para o SQL Server.
+
+As regras de negócio do ETL e o cálculo das métricas ficam na interface (index.html);
+este arquivo valida e guarda.
+
+Mapa do arquivo:
+  1. Configuração e utilitários ......... caminhos, horários, conexão
+  2. Banco: criação e migração .......... criar_banco
+  3. Backups ............................ fazer_backup, backup_antes_de_atualizar
+  4. Validação e gravação ............... salvar_*, gravar_lote, salvar_importacao
+  5. Exclusão segura e lixeira .......... checar_exclusao, mover_para_lixeira, restaurar_da_lixeira
+  6. Arquivos exportados ................ destino_exportacao, organizar_pasta
+  7. API HTTP ........................... class Handler (do_GET, do_PUT, do_DELETE, do_POST)
+  8. Cópia para o SQL Server ............ sqlserver_*
+  9. Inicialização e atualização ........ criar_atalho, main
+
 Pastas usadas, todas dentro da pasta SalesOps:
-  dados\salesops.db          banco de dados SQLite (leads, respostas, registros)
-  backups\                     cópia diária automática do banco (guarda as 30 últimas)
-  exportacoes\Pre-Qualificacao\  formulários .xlsx gerados pelo app
-  exportacoes\Diagnosticos\      diagnósticos .xlsx
-  exportacoes\Demonstrativos\    demonstrativos mensais .xlsx e .pdf
+  dados\salesops.db              banco de dados SQLite
+  backups\                       cópia diária automática do banco (guarda as 30 últimas)
+  exportacoes\<tipo>\<AAAA-MM>\  relatórios .xlsx e .pdf gerados pelo app
 """
 import contextlib
 import datetime
@@ -63,21 +84,32 @@ trava = threading.Lock()
 
 def agora():
     # 3.2: mesmo formato da tela (UTC com "Z"); a tela converte para o horário local ao mostrar
+    """Data e hora atuais em UTC, no formato da interface (AAAA-MM-DDTHH:MM:SSZ).
+
+    A interface converte para o horário local ao exibir.
+    """
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def agora_local():
+    """Data e hora atuais no horário do computador (usado em logs e nomes de arquivo)."""
     return datetime.datetime.now().isoformat(timespec="seconds")
 
 
 def preparar_pastas():
+    """Cria as pastas de dados, backups e exportações, se ainda não existirem."""
     for p in [DADOS, BACKUPS, EXPORT] + [os.path.join(EXPORT, n) for n in PASTAS_EXPORT]:
         os.makedirs(p, exist_ok=True)
 
 
 @contextlib.contextmanager
 def conectar():
-    """Abre o banco, confirma as alterações e fecha a conexão ao final."""
+    """Abre uma conexão com o banco SQLite e cuida da transação.
+
+    Uso: ``with conectar() as con: ...``. Se o bloco terminar sem erro, as alterações
+    são confirmadas (commit); se houver erro, tudo é desfeito (rollback). A conexão
+    é sempre fechada no final.
+    """
     con = sqlite3.connect(BANCO, timeout=10)
     con.row_factory = sqlite3.Row
     try:
@@ -91,6 +123,13 @@ def conectar():
 
 
 def criar_banco():
+    """Cria as tabelas que ainda não existem e aplica as migrações de versões antigas.
+
+    É seguro rodar toda vez que o app abre: ``CREATE TABLE IF NOT EXISTS`` não recria
+    o que já existe, e cada coluna nova só é adicionada (``ALTER TABLE ... ADD COLUMN``)
+    depois de conferir com ``PRAGMA table_info`` que ela ainda não está lá.
+    Os comentários com número (ex.: "3.1:") indicam a versão que trouxe cada mudança.
+    """
     with conectar() as con:
         con.executescript(
             """
@@ -286,7 +325,16 @@ def criar_banco():
 
 
 def fazer_backup(forcar=False):
-    """Copia o banco para backups\\salesops_AAAA-MM-DD.db (uma vez por dia) e guarda as 30 últimas."""
+    """Copia o banco para backups/salesops_AAAA-MM-DD.db, uma vez por dia.
+
+    Args:
+        forcar: se True, faz uma cópia extra agora (backup manual), com a hora no nome.
+
+    Guarda os 30 backups diários mais recentes e, separadamente, os 30 manuais.
+
+    Retorna:
+        O nome do arquivo criado, ou None se já havia backup do dia ou não há banco.
+    """
     hoje = datetime.date.today().isoformat()
     nome = f"salesops_{hoje}.db"
     if forcar:
@@ -315,7 +363,11 @@ def fazer_backup(forcar=False):
 
 
 def backup_antes_de_atualizar():
-    """3.1: se o banco é de uma versão anterior, guarda uma cópia antes de qualquer migração."""
+    """Guarda uma cópia do banco antes de migrá-lo para uma versão nova do app.
+
+    Retorna:
+        O nome do arquivo criado, ou None se o banco já está na versão atual.
+    """
     if not os.path.exists(BANCO):
         return None
     try:
@@ -340,7 +392,11 @@ def backup_antes_de_atualizar():
 
 
 class Conflito(Exception):
-    """O item foi alterado por outra janela do app depois que esta janela o carregou."""
+    """Erro de concorrência: o item foi alterado por outra janela depois que esta o carregou.
+
+    Vira uma resposta HTTP 409 com a versão atual do item, para a interface avisar
+    o usuário em vez de sobrescrever a alteração da outra janela.
+    """
 
     def __init__(self, tabela, item_id, atual):
         super().__init__("conflito")
@@ -348,6 +404,10 @@ class Conflito(Exception):
 
 
 def lead_de_linha(r):
+    """Converte uma linha da tabela leads no objeto completo do lead.
+
+    Os campos ficam na coluna ``dados`` (JSON); o id e a versão (rev) vêm das colunas.
+    """
     return {**json.loads(r["dados"]), "id": r["id"], "rev": r["rev"]}
 
 
@@ -356,7 +416,21 @@ EMPRESA_SQL = """SELECT id, nome, razao_social AS razaoSocial, cnpj, telefone, e
 
 
 def _proxima_rev(con, tabela, item_id, enviada, atual_fn):
-    """Confere a versão enviada pela tela. Item novo: rev 1. Item existente: a tela precisa ter a versão atual."""
+    """Controle de versão por linha (concorrência otimista).
+
+    Args:
+        con: conexão aberta.
+        tabela: "leads" ou "empresas".
+        item_id: id do item que está sendo gravado.
+        enviada: versão (rev) que a interface tinha quando carregou o item.
+        atual_fn: função que devolve o item atual, usada na mensagem de conflito.
+
+    Retorna:
+        A próxima versão: 1 para item novo, rev atual + 1 para item existente.
+
+    Erros:
+        Conflito: se a versão enviada não é a atual (outra janela gravou antes).
+    """
     row = con.execute(f"SELECT rev FROM {tabela} WHERE id = ?", (item_id,)).fetchone()
     if not row:
         return 1
@@ -370,6 +444,15 @@ def _proxima_rev(con, tabela, item_id, enviada, atual_fn):
 
 
 def data_valida(t, com_hora=False):
+    """Confere se o texto é uma data válida entre 1990 e 2100.
+
+    Args:
+        t: data no formato AAAA-MM-DD (ou AAAA-MM-DDTHH:MM se com_hora=True).
+        com_hora: exige também a hora (usado nos chamados de suporte).
+
+    Retorna:
+        True se a data é válida.
+    """
     t = str(t or "")
     try:
         if com_hora:
@@ -384,6 +467,18 @@ def data_valida(t, com_hora=False):
 
 
 def salvar_lead(con, lead):
+    """Valida e grava (insere ou atualiza) um lead.
+
+    As colunas fixas (empresa, funil, etapa, score...) servem para filtros; o lead
+    completo fica em JSON na coluna ``dados``.
+
+    Retorna:
+        A nova versão (rev) do lead.
+
+    Erros:
+        ValueError: id inválido ou lead sem empresa.
+        Conflito: o lead foi alterado por outra janela.
+    """
     lid = str(lead.get("id", ""))
     if not ID_OK.match(lid):
         raise ValueError("id de lead inválido")
@@ -407,6 +502,15 @@ def salvar_lead(con, lead):
 
 
 def salvar_empresa(con, e):
+    """Valida e grava (insere ou atualiza) uma empresa do cadastro único.
+
+    Retorna:
+        A nova versão (rev) da empresa.
+
+    Erros:
+        ValueError: id inválido ou empresa sem nome.
+        Conflito: a empresa foi alterada por outra janela.
+    """
     eid = str(e.get("id", ""))
     if not ID_OK.match(eid):
         raise ValueError("id de empresa inválido")
@@ -430,6 +534,23 @@ CANAIS = ("Ligação", "WhatsApp", "E-mail", "LinkedIn")
 
 
 def salvar_registro(con, rid, dados):
+    """Valida e grava um registro da rotina comercial (a tabela fato do app).
+
+    Regras conferidas antes de gravar:
+      - tipo: contato, tentativa, reuniao, proposta, implantacao, impl_andamento ou contrato;
+      - canal: Ligação, WhatsApp, E-mail ou LinkedIn (ou vazio);
+      - data válida e não futura (tolerância de 1 dia por causa do fuso);
+      - na implantação, o início não pode ser depois da finalização;
+      - valor entre 0 e VALOR_MAX, arredondado para centavos.
+
+    Args:
+        con: conexão aberta.
+        rid: id do registro (vindo do CRM é determinístico, o que torna a importação idempotente).
+        dados: campos do registro enviados pela interface.
+
+    Erros:
+        ValueError: se alguma regra acima não é atendida.
+    """
     if not ID_OK.match(rid):
         raise ValueError("id inválido")
     if dados.get("tipo") not in ("contato", "tentativa", "reuniao", "proposta", "implantacao", "impl_andamento", "contrato"):
@@ -462,6 +583,12 @@ def salvar_registro(con, rid, dados):
 
 
 def salvar_cliente(con, cid, dados):
+    """Valida e grava um cliente da carteira (pós-venda).
+
+    Erros:
+        ValueError: id inválido, sem empresa, situação fora de Ativo/Cancelado,
+        mensalidade inválida ou data de início inválida.
+    """
     if not ID_OK.match(cid) or not str(dados.get("empresa") or "").strip():
         raise ValueError("cliente inválido")
     situacao = dados.get("situacao") or "Ativo"
@@ -491,6 +618,14 @@ def salvar_cliente(con, cid, dados):
 
 
 def salvar_chamado(con, cid, dados):
+    """Valida e grava um chamado de suporte.
+
+    Confere datas de abertura e resolução (com hora), exige origem e prioridade e
+    impede que a resolução seja anterior à abertura.
+
+    Erros:
+        ValueError: se alguma regra não é atendida.
+    """
     if not ID_OK.match(cid) or not str(dados.get("empresa") or "").strip():
         raise ValueError("chamado sem cliente")
     if not data_valida(dados.get("abertoEm"), True):
@@ -514,7 +649,20 @@ def salvar_chamado(con, cid, dados):
 
 
 def gravar_lote(con, lote):
-    """Grava tudo de uma importação numa transação só: ou entra tudo, ou nada."""
+    """Grava uma importação inteira de uma vez (o "Load" do ETL).
+
+    Roda dentro de uma única transação aberta por quem chama (``with conectar()``):
+    se qualquer item falhar na validação, nada é gravado. A ordem respeita as
+    dependências: empresas, leads, clientes, registros, chamados e, por fim, o resumo
+    da importação para auditoria.
+
+    Args:
+        con: conexão aberta.
+        lote: dicionário com listas por tabela ({"leads": [...], "registros": [...], ...}).
+
+    Retorna:
+        As novas versões (rev) dos leads e empresas gravados.
+    """
     revs = {"leads": {}, "empresas": {}}
     for e in lote.get("empresas") or []:
         revs["empresas"][str(e.get("id"))] = salvar_empresa(con, e)
@@ -535,7 +683,14 @@ IMPORT_TIPOS = {"leads", "empresas", "registros", "clientes", "chamados", "crm-e
 
 
 def salvar_importacao(con, imp):
-    """3.15: guarda o resumo de cada importação (o que entrou, o que mudou, antes e depois)."""
+    """Guarda o resumo de uma importação na tabela importacoes (auditoria).
+
+    Registra contagens (novos, atualizados, sem mudança, ignorados, erros) e o detalhe
+    de cada linha com o antes e o depois. Mantém as 300 importações mais recentes.
+
+    Erros:
+        ValueError: id ou tipo de importação inválido, ou resumo grande demais.
+    """
     iid = str(imp.get("id", ""))
     if not ID_OK.match(iid):
         raise ValueError("id da importação inválido")
@@ -554,21 +709,33 @@ def salvar_importacao(con, imp):
 
 
 class Bloqueado(Exception):
+    """Erro para operações que não podem ser feitas (ex.: excluir um lead que ainda tem registros).
+
+    Vira uma resposta HTTP 409 com a explicação para o usuário.
+    """
     pass
 
 
 def _plural(n, um, varios):
+    """Escreve "1 lead" ou "3 leads", conforme a quantidade."""
     return f"{n} {um if n == 1 else varios}"
 
 
 def _norm(t):
     # mesmo critério da tela: minúsculas, sem acentos, espaços simples
+    """Normaliza um texto para comparação: minúsculas, sem acentos e com espaços simples.
+
+    É o mesmo critério da interface, usado para achar empresas pelo nome.
+    """
     t = unicodedata.normalize("NFD", str(t or "").lower())
     return " ".join("".join(c for c in t if not unicodedata.combining(c)).split())
 
 
 def registrar_erro(texto):
-    """3.1: guarda erros em dados\\erros.log (o arquivo é recomeçado quando passa de 1 MB)."""
+    """Anota um erro em dados/erros.log (o arquivo recomeça quando passa de 1 MB).
+
+    Nunca levanta exceção: falhar ao registrar um erro não pode derrubar o app.
+    """
     try:
         os.makedirs(DADOS, exist_ok=True)
         arq = os.path.join(DADOS, "erros.log")
@@ -581,6 +748,7 @@ def registrar_erro(texto):
 
 
 def leads_da_empresa(con, empresa_id):
+    """Devolve os ids dos leads ligados a uma empresa (o vínculo fica no JSON do lead)."""
     out = []
     for r in con.execute("SELECT id, dados FROM leads"):
         try:
@@ -592,7 +760,15 @@ def leads_da_empresa(con, empresa_id):
 
 
 def checar_exclusao(con, tabela, item_id, row):
-    """Regras de integridade: devolve a lista de vínculos que impedem a exclusão."""
+    """Regras de integridade antes de excluir: lista o que ainda depende do item.
+
+    O banco não tem chaves estrangeiras declaradas; quem garante a integridade é
+    esta função. Exemplos: uma empresa com leads, um lead com registros ou um
+    cliente com chamados não podem ser excluídos.
+
+    Retorna:
+        Lista de motivos (ex.: ["3 leads", "2 chamados"]); vazia se pode excluir.
+    """
     motivos = []
     if tabela == "empresas":
         nome = _norm(row["nome"])
@@ -625,6 +801,7 @@ def checar_exclusao(con, tabela, item_id, row):
 
 
 def descrever(tabela, row):
+    """Texto curto que identifica o item na lixeira (ex.: "Empresa X · contato · 2026-11-10")."""
     if tabela == "leads":
         d = json.loads(row["dados"] or "{}")
         return " · ".join(x for x in [row["empresa"], d.get("contato")] if x)
@@ -638,6 +815,14 @@ def descrever(tabela, row):
 
 
 def mover_para_lixeira(con, tabela, item_id):
+    """Exclusão reversível: guarda o item na lixeira e depois o remove da tabela.
+
+    Retorna:
+        O id do item na lixeira.
+
+    Erros:
+        Bloqueado: item não encontrado ou com dependências (ver checar_exclusao).
+    """
     row = con.execute(f"SELECT * FROM {tabela} WHERE id = ?", (item_id,)).fetchone()
     if not row:
         raise Bloqueado("item não encontrado (pode já ter sido excluído)")
@@ -651,6 +836,17 @@ def mover_para_lixeira(con, tabela, item_id):
 
 
 def restaurar_da_lixeira(con, lid):
+    """Devolve um item da lixeira para a sua tabela.
+
+    Antes confere se aquilo de que ele depende existe (ex.: para restaurar um
+    registro, o lead e a empresa precisam existir).
+
+    Retorna:
+        O nome da tabela para onde o item voltou.
+
+    Erros:
+        Bloqueado: item inexistente, id já usado ou dependência ainda na lixeira.
+    """
     item = con.execute("SELECT * FROM lixeira WHERE id = ?", (lid,)).fetchone()
     if not item:
         raise Bloqueado("item não está mais na lixeira")
@@ -682,6 +878,11 @@ def restaurar_da_lixeira(con, lid):
 
 
 def nome_seguro(nome):
+    """Limpa o nome de um arquivo exportado e só aceita .xlsx ou .pdf.
+
+    Remove caminhos e caracteres proibidos no Windows, para que ninguém consiga
+    gravar fora da pasta de exportações.
+    """
     nome = os.path.basename(unquote(nome or ""))
     nome = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "", nome).strip(" .")
     if not re.search(r"\.(xlsx|pdf)$", nome, re.I):
@@ -703,8 +904,11 @@ def mes_do_arquivo(nome, mtime=None):
 
 
 def destino_exportacao(pasta, nome):
-    """3.3: exportações ficam em exportacoes\\<tipo>\\<AAAA-MM>\\ (modelos ficam soltos em Modelos).
-    Gerar de novo o mesmo relatório substitui o anterior; se ele estiver aberto no Excel, salva como "(2)"."""
+    """Caminho onde salvar um relatório: exportacoes/<tipo>/<AAAA-MM>/<nome>.
+
+    Gerar de novo o mesmo relatório substitui o anterior; se ele estiver aberto no
+    Excel, salva como "(2)". Os modelos ficam soltos na pasta Modelos.
+    """
     base = os.path.join(EXPORT, pasta) if pasta == "Modelos" else os.path.join(EXPORT, pasta, mes_do_arquivo(nome))
     os.makedirs(base, exist_ok=True)
     destino = os.path.join(base, nome)
@@ -718,10 +922,16 @@ def destino_exportacao(pasta, nome):
 
 
 def organizar_pasta():
-    """3.3: arruma a pasta do app (seguro rodar sempre; só mexe no que o próprio app cria).
-    - documentação e exemplos vão para "Documentação"
-    - exportações soltas vão para a subpasta do mês; cópias repetidas "(2)", "(3)"... ficam só na mais recente
-    - remove arquivos do app que não são mais usados"""
+    """Arruma a pasta do app ao abrir (seguro rodar sempre; só mexe no que o app cria).
+
+      - documentação e exemplos vão para "Documentação";
+      - exportações soltas vão para a subpasta do mês, e cópias repetidas "(2)", "(3)"
+        ficam só na mais recente;
+      - remove arquivos de versões antigas que não são mais usados.
+
+    Retorna:
+        A lista do que foi feito (também anotada em dados/organizacao.log).
+    """
     feito = []
     os.makedirs(DOCS, exist_ok=True)
     for nome in ("Documentacao_Tecnica_SalesOps.pdf", "Exemplos de relatórios (dados fictícios)", "HISTORICO_DE_VERSOES.txt"):
@@ -813,12 +1023,13 @@ ANEXOS_POR_CHAMADO = 10
 
 
 def limpar_anexos_orfaos(con):
-    """3.5: fotos de chamados que não existem mais (nem na lixeira) são apagadas."""
+    """Apaga fotos de chamados que não existem mais (nem na lixeira)."""
     con.execute("""DELETE FROM anexos WHERE chamado_id NOT IN (SELECT id FROM chamados)
                    AND chamado_id NOT IN (SELECT item_id FROM lixeira WHERE tabela = 'chamados')""")
 
 
 def caminho_livre(pasta, nome):
+    """Primeiro nome livre na pasta: "arquivo.xlsx", "arquivo (2).xlsx", "arquivo (3).xlsx"..."""
     base, ext = os.path.splitext(nome)
     destino, n = os.path.join(pasta, nome), 2
     while os.path.exists(destino):
@@ -828,6 +1039,7 @@ def caminho_livre(pasta, nome):
 
 
 def abrir_no_explorer(caminho):
+    """Abre uma pasta no gerenciador de arquivos do sistema (Explorador no Windows)."""
     if sys.platform.startswith("win"):
         os.startfile(caminho)  # noqa: abre o Explorador de Arquivos
     elif sys.platform == "darwin":
@@ -837,13 +1049,26 @@ def abrir_no_explorer(caminho):
 
 
 class Handler(BaseHTTPRequestHandler):
+    """A API HTTP do app: recebe os pedidos da interface e responde em JSON.
+
+    Cada método atende um tipo de pedido:
+      - do_GET: leitura (ex.: /api/estado devolve todos os dados de uma vez) e arquivos da interface;
+      - do_PUT: gravação de um item (lead, registro, cliente, empresa, chamado, metas, contrato);
+      - do_DELETE: exclusão, que manda o item para a lixeira;
+      - do_POST: ações (gravar lote, restaurar da lixeira, exportar relatório, backup, SQL Server).
+
+    Códigos de resposta usados: 200/204 ok, 400 dado inválido, 403 origem não permitida,
+    404 não encontrado, 409 conflito ou operação bloqueada, 500 erro inesperado (anotado em erros.log).
+    """
     server_version = "SalesOps/" + VERSAO
 
     def log_message(self, *args):
+        """Silencia o log padrão de cada pedido no console."""
         pass  # silencioso
 
     # ---------- respostas ----------
     def _json(self, obj, status=200):
+        """Envia uma resposta em JSON com o código HTTP informado."""
         corpo = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -853,6 +1078,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(corpo)
 
     def _erro(self, status, msg):
+        """Envia uma resposta de erro em texto; erros 500 também vão para erros.log."""
         if status >= 500:
             registrar_erro(f"{self.command} {self.path}: {msg}\n{traceback.format_exc()}")
         corpo = msg.encode("utf-8")
@@ -863,16 +1089,22 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(corpo)
 
     def _vazio(self):
+        """Envia uma resposta de sucesso sem conteúdo (HTTP 204)."""
         self.send_response(204)
         self.end_headers()
 
     def _corpo(self):
+        """Lê o corpo do pedido (limite de 60 MB)."""
         n = int(self.headers.get("Content-Length") or 0)
         if n > 60 * 1024 * 1024:
             raise ValueError("arquivo grande demais")
         return self.rfile.read(n) if n else b""
 
     def _arquivo(self, base, rel):
+        """Serve um arquivo estático (HTML, JS, fontes, modelos) de dentro da pasta base.
+
+        Recusa caminhos que tentam sair da pasta (ex.: "../").
+        """
         base = os.path.normpath(base)
         caminho = os.path.normpath(os.path.join(base, rel))
         try:
@@ -897,23 +1129,43 @@ class Handler(BaseHTTPRequestHandler):
 
     def _host_ok(self):
         # 3.0: só atende quem chama o app pelo endereço local (bloqueia "DNS rebinding" de sites maliciosos)
+        """Segurança: só atende pedidos feitos pelo endereço local do app.
+
+        Bloqueia o ataque de "DNS rebinding", em que um site malicioso tenta falar com
+        servidores locais do computador.
+        """
         return (self.headers.get("Host") or "").lower() in (f"127.0.0.1:{PORTA}", f"localhost:{PORTA}", f"{NOME_HOST}:{PORTA}")
 
     def _seguro(self):
         # aceita só pedidos vindos do próprio app
+        """Segurança: além do endereço, exige que o pedido venha da própria página do app (cabeçalho Origin)."""
         origem = self.headers.get("Origin")
         return self._host_ok() and origem in (None, f"http://127.0.0.1:{PORTA}", f"http://localhost:{PORTA}", f"http://{NOME_HOST}:{PORTA}")
 
     def _ler_json(self, padrao=b"{}"):
+        """Lê o corpo do pedido como JSON, recusando valores como NaN e Infinity."""
         def recusar(c):
             raise ValueError("número inválido: " + c)
         return json.loads(self._corpo() or padrao, parse_constant=recusar)
 
     def _conflito(self, c):
+        """Responde HTTP 409 com a versão atual do item que teve conflito."""
         return self._json({"conflito": True, "tabela": c.tabela, "id": c.item_id, "atual": c.atual}, 409)
 
     # ---------- rotas ----------
     def do_GET(self):
+        """Pedidos de leitura.
+
+        Rotas principais:
+          - /api/estado: todos os dados que a interface precisa (leads, registros, clientes,
+            chamados, empresas, metas, contrato, lixeira). A interface carrega tudo de uma vez
+            e calcula as métricas em memória;
+          - /api/importacoes e /api/importacoes/<id>: histórico e detalhe das importações;
+          - /api/versao: versão em execução (dispara a atualização automática);
+          - /api/sqlserver: configuração da cópia no SQL Server;
+          - /api/anexos/<id>: foto de um chamado;
+          - demais caminhos: arquivos da interface (index.html, scripts, fontes) e modelos.
+        """
         url = urlparse(self.path)
         p = url.path
         if not self._host_ok() or (p.startswith("/api/") and not self._seguro()):
@@ -995,6 +1247,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._erro(500, str(e))
 
     def do_PUT(self):
+        """Pedidos de gravação de um item.
+
+        Rotas: /api/leads/<id>, /api/registros/<id>, /api/clientes/<id>, /api/empresas/<id>,
+        /api/chamados/<id>, /api/metas/<AAAA-MM> e /api/contrato. Cada gravação passa pela
+        função salvar_* correspondente, que valida antes de gravar.
+        """
         if not self._seguro():
             return self._erro(403, "origem não permitida")
         p = urlparse(self.path).path
@@ -1056,6 +1314,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._erro(500, str(e))
 
     def do_DELETE(self):
+        """Pedidos de exclusão.
+
+          - /api/<tabela>/<id>: move o item para a lixeira (se não tiver dependências);
+          - /api/lixeira/<n> e /api/lixeira: apagam de vez da lixeira;
+          - /api/anexos/<id>: apaga uma foto.
+        """
         if not self._seguro():
             return self._erro(403, "origem não permitida")
         p = urlparse(self.path).path
@@ -1089,6 +1353,18 @@ class Handler(BaseHTTPRequestHandler):
             return self._erro(500, str(e))
 
     def do_POST(self):
+        """Pedidos de ação.
+
+        Rotas principais:
+          - /api/lote: grava uma importação inteira numa transação (ver gravar_lote);
+          - /api/lixeira/<n>/restaurar: restaura um item da lixeira;
+          - /api/exportar?pasta=&nome=: salva um relatório gerado no navegador;
+          - /api/abrir: abre uma pasta no Explorador;
+          - /api/anexos: anexa uma foto a um chamado (confere tipo e assinatura do arquivo);
+          - /api/backup: backup manual;
+          - /api/sqlserver/sincronizar e /api/sqlserver/instalar: cópia no SQL Server;
+          - /api/encerrar: usado por uma versão nova para fechar a antiga.
+        """
         if not self._seguro():
             return self._erro(403, "origem não permitida")
         url = urlparse(self.path)
@@ -1202,10 +1478,12 @@ sqlserver_trava = threading.Lock()
 
 
 class SemPyodbc(Exception):
+    """Erro: o componente pyodbc (necessário só para o SQL Server) não está instalado."""
     pass
 
 
 def sqlserver_cfg():
+    """Lê a configuração do SQL Server salva (servidor, banco, última sincronização)."""
     try:
         with open(SQLSERVER_CFG, encoding="utf-8") as f:
             c = json.load(f)
@@ -1215,11 +1493,17 @@ def sqlserver_cfg():
 
 
 def sqlserver_salvar_cfg(c):
+    """Salva a configuração do SQL Server em dados/sqlserver.json."""
     with open(SQLSERVER_CFG, "w", encoding="utf-8") as f:
         json.dump(c, f, ensure_ascii=False, indent=1)
 
 
 def _pyodbc():
+    """Importa o pyodbc, procurando também na pasta de pacotes do usuário.
+
+    Erros:
+        SemPyodbc: se o componente não está instalado.
+    """
     try:
         import pyodbc  # noqa
         return pyodbc
@@ -1239,6 +1523,7 @@ def _pyodbc():
 
 
 def sqlserver_instalar_pyodbc():
+    """Instala o pyodbc com pip (--user, sem precisar de administrador)."""
     r = subprocess.run([sys.executable, "-m", "pip", "install", "--user", "pyodbc"],
                        capture_output=True, text=True, timeout=600)
     if r.returncode != 0:
@@ -1248,6 +1533,14 @@ def sqlserver_instalar_pyodbc():
 
 
 def _sqlserver_conectar(pyodbc, servidor, banco, autocommit):
+    """Conecta no SQL Server com autenticação do Windows, tentando os drivers ODBC disponíveis.
+
+    Retorna:
+        (conexão, nome do driver usado).
+
+    Erros:
+        RuntimeError: se nenhum driver conseguiu conectar.
+    """
     erros = []
     instalados = set(pyodbc.drivers())
     drivers = [d for d in SQLSERVER_DRIVERS if d in instalados] or SQLSERVER_DRIVERS
@@ -1262,6 +1555,11 @@ def _sqlserver_conectar(pyodbc, servidor, banco, autocommit):
 
 
 def _sqlserver_achar(pyodbc, cfg):
+    """Descobre o SQL Server do computador: o configurado ou, se não houver, os nomes mais comuns.
+
+    Retorna:
+        (nome do servidor, conexão no banco master, driver).
+    """
     tentar = [cfg["servidor"]] if cfg.get("servidor") else SQLSERVER_SERVIDORES
     erros = []
     for s in tentar:
@@ -1275,6 +1573,7 @@ def _sqlserver_achar(pyodbc, cfg):
 
 
 def _tipo_sqlserver(tipo):
+    """Converte um tipo do SQLite para o SQL Server: INTEGER→BIGINT, REAL→FLOAT, o resto→NVARCHAR(MAX)."""
     t = (tipo or "").upper()
     if "INT" in t:
         return "BIGINT"
@@ -1284,11 +1583,22 @@ def _tipo_sqlserver(tipo):
 
 
 def _q(nome):
+    """Coloca um nome de tabela ou coluna entre colchetes, como o T-SQL exige."""
     return "[" + str(nome).replace("]", "]]") + "]"
 
 
 def sqlserver_dados():
-    """Lê o SQLite e devolve {tabela: (colunas [(nome, tipo)], linhas)}, com as tabelas extras dos leads."""
+    """Lê o SQLite e prepara as tabelas para copiar ao SQL Server.
+
+    Além das tabelas do app, "abre" o JSON dos leads em três tabelas planas, mais
+    fáceis de consultar em SQL ou no Power BI:
+      - lead_resumo: uma linha por lead (origem, segmento, funil, score, última interação);
+      - lead_pessoas: uma linha por pessoa de cada lead;
+      - lead_respostas_pq: uma linha por resposta da pré-qualificação (formato longo).
+
+    Retorna:
+        {tabela: (colunas [(nome, tipo)], linhas)}.
+    """
     out = {}
     with trava, conectar() as con:
         for t in SQLSERVER_TABELAS:
@@ -1348,7 +1658,13 @@ def sqlserver_dados():
 
 
 def sqlserver_sql(dados, banco):
-    """Comandos T-SQL da sincronização (separado da execução para poder ser conferido)."""
+    """Monta os comandos T-SQL da cópia: DROP, CREATE e INSERT de cada tabela.
+
+    Fica separada da execução para poder ser testada sem um SQL Server.
+
+    Retorna:
+        (lista de (comando, linhas), data e hora da sincronização).
+    """
     cmds = []
     for t, (cols, linhas) in dados.items():
         cmds.append((f"IF OBJECT_ID(N'dbo.{_q(t)}', N'U') IS NOT NULL DROP TABLE dbo.{_q(t)}", None))
@@ -1366,6 +1682,18 @@ def sqlserver_sql(dados, banco):
 
 
 def sqlserver_sincronizar(servidor=None, banco=None):
+    """Copia o banco inteiro para o SQL Server, numa transação só.
+
+    Quem está consultando continua vendo a cópia anterior completa até a nova terminar.
+    Só uma sincronização roda por vez.
+
+    Args:
+        servidor: nome do servidor (o mesmo do SSMS); None usa o salvo ou procura.
+        banco: nome do banco de destino (padrão "SalesOps"), criado se não existir.
+
+    Retorna:
+        Resumo com servidor, banco, driver, linhas por tabela e tempo gasto.
+    """
     if not sqlserver_trava.acquire(blocking=False):
         raise ValueError("já existe uma sincronização em andamento")
     try:
@@ -1409,7 +1737,10 @@ def sqlserver_sincronizar(servidor=None, banco=None):
 
 
 def criar_atalho():
-    """Cria o atalho "Abrir SalesOps" (sem .bat) apontando para este Python e este servidor."""
+    """Cria no Windows o atalho "Abrir SalesOps" apontando para este Python e este servidor.
+
+    Só recria se algo mudou (Python, script ou ícone).
+    """
     if not sys.platform.startswith("win"):
         return
     atalho = os.path.join(RAIZ, "Abrir SalesOps.lnk")
@@ -1459,9 +1790,15 @@ def criar_atalho():
 class Servidor(ThreadingHTTPServer):
     # No Windows, SO_REUSEADDR deixa DOIS processos ouvirem a mesma porta (e o navegador cai no antigo).
     # Por isso usamos porta exclusiva lá.
+    """Servidor HTTP com uma thread por pedido.
+
+    No Windows usa porta exclusiva, para que duas versões do app não escutem a mesma
+    porta ao mesmo tempo.
+    """
     allow_reuse_address = os.name != "nt"
 
     def server_bind(self):
+        """Liga o servidor à porta, com uso exclusivo no Windows."""
         if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         super().server_bind()
@@ -1472,7 +1809,10 @@ _reiniciando = threading.Event()
 
 
 def versao_no_disco():
-    """Versão escrita no servidor.py que está na pasta (muda quando o app é atualizado)."""
+    """Versão escrita no servidor.py da pasta (muda quando o app é atualizado).
+
+    Só relê o arquivo quando a data de modificação muda.
+    """
     arq = os.path.abspath(__file__)
     try:
         mt = os.path.getmtime(arq)
@@ -1503,7 +1843,7 @@ def reiniciar_com_versao_nova():
 
 
 def eh_salesops():
-    """3.1: confere se quem está na porta é mesmo o SalesOps (todas as versões respondem com Server: SalesOps/...)."""
+    """Confere se quem está usando a porta é mesmo o SalesOps (pelo cabeçalho Server)."""
     import urllib.request
     import urllib.error
     try:
@@ -1516,7 +1856,10 @@ def eh_salesops():
 
 
 def matar_quem_usa_a_porta():
-    """Último recurso no Windows: encerra o processo antigo que ainda segura a porta do app."""
+    """Último recurso no Windows: encerra o processo antigo do SalesOps que ainda segura a porta.
+
+    Só age se confirmar que é o SalesOps.
+    """
     if os.name != "nt" or not eh_salesops():
         return False
     try:
@@ -1535,6 +1878,7 @@ def matar_quem_usa_a_porta():
 
 
 def ja_rodando():
+    """True se já existe algo escutando na porta do app."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.settimeout(0.5)
         return s.connect_ex(("127.0.0.1", PORTA)) == 0
@@ -1551,6 +1895,7 @@ def versao_rodando():
 
 
 def encerrar_antigo():
+    """Pede para a versão antiga do app se encerrar e espera até 6 segundos a porta liberar."""
     import time
     import urllib.request
     try:
@@ -1566,6 +1911,7 @@ def encerrar_antigo():
 
 
 def tirar_versao_antiga():
+    """Fecha a versão antiga: primeiro pedindo com educação, depois encerrando o processo."""
     if encerrar_antigo():
         return True
     import time
@@ -1578,6 +1924,16 @@ def tirar_versao_antiga():
 
 
 def main():
+    """Ponto de entrada: prepara tudo e sobe o servidor.
+
+    Ordem:
+      1. se o app já está aberto: na mesma versão, só abre o navegador; em versão antiga, fecha a antiga;
+      2. cria as pastas;
+      3. faz backup ANTES de migrar o banco;
+      4. cria e migra o banco (criar_banco);
+      5. organiza a pasta e cria o atalho;
+      6. sobe o servidor em 127.0.0.1:8765 e abre o navegador.
+    """
     global SERVIDOR
     endereco = f"http://{NOME_HOST}:{PORTA}/"  # *.localhost aponta para este computador (Chrome, Edge e Firefox)
     if ja_rodando():
